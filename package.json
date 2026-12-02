@@ -1,0 +1,14 @@
+{
+  "name": "t3-ntfy-sidecar",
+  "version": "1.0.0",
+  "description": "Forwards T3 Code agent alerts to an ntfy topic",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node sidecar.mjs",
+    "test": "node --test"
+  }
+}

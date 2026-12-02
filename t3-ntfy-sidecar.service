@@ -1,0 +1,19 @@
+[Unit]
+Description=T3 Code alerts to ntfy
+After=t3code.service network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/t3-ntfy-sidecar/env
+# If Node is managed by fnm/nvm/mise and not in systemd's default PATH, replace
+# `/usr/bin/env node` with the absolute path from `which node`.
+# Update the script path to match where you cloned this repository.
+ExecStart=/usr/bin/env node /path/to/t3-ntfy-sidecar/sidecar.mjs
+Restart=always
+RestartSec=10
+# 78: bad token or unsupported server protocol. The sidecar already sent an ntfy message saying so.
+RestartPreventExitStatus=78
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target
