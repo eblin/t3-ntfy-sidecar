@@ -2,15 +2,22 @@
 // Forwards T3 Code agent alerts to an ntfy topic. Connects to a running T3 Code
 // server as a read-only client and listens to its shell stream; see lib.mjs for
 // the alert rules. Requires Node 22+ (global WebSocket). No dependencies.
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 
-import { createAlertTracker, ntfyRequestHeaders, threadClickUrl } from "./lib.mjs";
+import {
+  checkEnvironmentDescriptor,
+  createAlertTracker,
+  ntfyRequestHeaders,
+  threadClickUrl,
+} from "./lib.mjs";
 
 const SUPPORTED_PROTOCOL = 2;
 // systemd is told not to restart on this code: the cause needs a person.
 const EXIT_NEEDS_ATTENTION = 78;
 const PING_INTERVAL_MS = 10_000;
 const SILENCE_LIMIT_MS = 35_000;
+const HEARTBEAT_WRITE_INTERVAL_MS = 5_000;
 
 const env = (name, fallback) => {
   const value = process.env[name] ?? fallback;
@@ -29,6 +36,22 @@ const tokenFile = env("T3_TOKEN_FILE");
 const clickBaseUrl = env("CLICK_BASE_URL", t3Url);
 // A viewing client reports its visit at most every 10 s, so the hold must exceed that.
 const holdMs = Number(env("HOLD_MS", "12000"));
+const heartbeatFile =
+  process.env.HEARTBEAT_FILE?.trim() ||
+  (process.env.XDG_RUNTIME_DIR ? join(process.env.XDG_RUNTIME_DIR, "t3-ntfy-sidecar.heartbeat") : undefined);
+
+let lastHeartbeatWriteAt = 0;
+function touchHeartbeat(force = false) {
+  if (!heartbeatFile) return;
+  const now = Date.now();
+  if (!force && now - lastHeartbeatWriteAt < HEARTBEAT_WRITE_INTERVAL_MS) return;
+  try {
+    writeFileSync(heartbeatFile, `${new Date(now).toISOString()}\n`);
+    lastHeartbeatWriteAt = now;
+  } catch (error) {
+    log("heartbeat write failed", { error: String(error) });
+  }
+}
 
 const readNtfyToken = () =>
   ntfyTokenFile ? readFileSync(ntfyTokenFile, "utf8").trim() : ntfyTokenEnv;
@@ -105,15 +128,21 @@ const tracker = createAlertTracker({
 });
 
 async function openSocket() {
-  const descriptor = await fetch(`${t3Url}/.well-known/t3/environment`, {
+  const descriptorResponse = await fetch(`${t3Url}/.well-known/t3/environment`, {
     signal: AbortSignal.timeout(10_000),
-  }).then((response) => response.json());
-  if (descriptor.orchestrationProtocolVersion !== SUPPORTED_PROTOCOL) {
-    await needsAttention(
-      `T3 Code ${descriptor.serverVersion} speaks orchestration protocol ${descriptor.orchestrationProtocolVersion}; this sidecar supports ${SUPPORTED_PROTOCOL}. Update the sidecar.`,
-    );
+  });
+  if (!descriptorResponse.ok) {
+    throw new Error(`environment descriptor request failed: HTTP ${descriptorResponse.status}`);
   }
-  environmentId = descriptor.environmentId;
+  const descriptor = await descriptorResponse.json();
+  const checked = checkEnvironmentDescriptor(descriptor, SUPPORTED_PROTOCOL);
+  if (checked.status === "unsupported") {
+    await needsAttention(checked.reason);
+  }
+  if (checked.status !== "ok") {
+    throw new Error(checked.error);
+  }
+  environmentId = checked.environmentId;
 
   const token = readFileSync(tokenFile, "utf8").trim();
   const ticketResponse = await fetch(`${t3Url}/api/auth/websocket-ticket/rpc`, {
@@ -162,6 +191,7 @@ async function runConnection() {
     });
     socket.addEventListener("message", (event) => {
       lastMessageAt = Date.now();
+      if (synchronized) touchHeartbeat();
       const decoded = JSON.parse(event.data);
       for (const message of Array.isArray(decoded) ? decoded : [decoded]) {
         if (message._tag === "Chunk") {
@@ -176,6 +206,7 @@ async function runConnection() {
               }
             } else if (item.kind === "synchronized") {
               synchronized = true;
+              touchHeartbeat(true);
               log("listening");
             } else {
               tracker.applyItem(item);

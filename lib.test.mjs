@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { createAlertTracker, ntfyRequestHeaders, threadClickUrl } from "./lib.mjs";
+import {
+  checkEnvironmentDescriptor,
+  createAlertTracker,
+  evaluateWatchdogState,
+  ntfyRequestHeaders,
+  threadClickUrl,
+} from "./lib.mjs";
 
 const HOLD = 12_000;
 const T0 = Date.parse("2026-11-12T10:00:00.000Z");
@@ -169,6 +175,187 @@ test("a subagent's approval alerts on its top-level thread", () => {
   assert.deepEqual(h.sent, [
     { threadId: "t1", phase: "waiting_for_approval", title: "Fix the bug", body: "Approval needed: t3code" },
   ]);
+});
+
+test("a subagent's user-only secret/link card alerts as waiting_for_input, but ordinary child input stays quiet", () => {
+  const h = setup();
+  h.update(
+    thread({
+      id: "child",
+      title: "child",
+      lineage: { parentThreadId: "t1", relationshipToParent: "subagent" },
+      pendingRuntimeRequest: { id: "q-coord", kind: "user_input", createdAt: iso(1_000) },
+      updatedAt: iso(1_000),
+    }),
+  );
+  h.advance(HOLD);
+  assert.equal(h.sent.length, 0);
+
+  h.update(
+    thread({
+      id: "child",
+      title: "child",
+      lineage: { parentThreadId: "t1", relationshipToParent: "subagent" },
+      pendingRuntimeRequest: {
+        id: "secret-1",
+        kind: "user_input",
+        userOnly: true,
+        createdAt: iso(2_000),
+      },
+      updatedAt: iso(2_000),
+    }),
+  );
+  h.advance(HOLD);
+  assert.deepEqual(h.sent, [
+    { threadId: "t1", phase: "waiting_for_input", title: "Fix the bug", body: "Waiting for input: t3code" },
+  ]);
+});
+
+test("background tasks marked needsUserAction alert on top-level threads and side chats", () => {
+  const h = setup();
+  h.update(
+    thread({
+      pendingBackgroundTasks: [
+        { taskId: "bg-1", kind: "background_task", needsUserAction: true, needsUserActionAt: iso(1_000) },
+      ],
+      updatedAt: iso(1_000),
+    }),
+  );
+  h.advance(HOLD);
+  assert.deepEqual(h.sent, [
+    { threadId: "t1", phase: "waiting_for_input", title: "Fix the bug", body: "Waiting for input: t3code" },
+  ]);
+
+  h.update(thread({ pendingBackgroundTasks: [], updatedAt: iso(20_000) }));
+  h.update(
+    thread({
+      id: "side",
+      title: "side",
+      lineage: { parentThreadId: "t1", relationshipToParent: null, sideChat: true },
+      activityRunStatus: null,
+      status: "completed",
+      pendingBackgroundTasks: [
+        { taskId: "bg-2", kind: "background_task", needsUserAction: true, needsUserActionAt: iso(21_000) },
+      ],
+      updatedAt: iso(21_000),
+    }),
+  );
+  h.advance(HOLD);
+  assert.equal(h.sent.length, 2);
+  assert.equal(h.sent[1]?.phase, "waiting_for_input");
+});
+
+test("delegated threads suppress terminal completion alerts", () => {
+  const h = setup();
+  h.update(completed(1_000, { delegatedFrom: { environmentId: "env-remote", threadId: "remote-1" } }));
+  h.advance(HOLD);
+  assert.equal(h.sent.length, 0);
+});
+
+test("checkEnvironmentDescriptor distinguishes transient invalid payloads from unsupported protocols", () => {
+  assert.deepEqual(
+    checkEnvironmentDescriptor(
+      { environmentId: "env-1", serverVersion: "0.1.16", orchestrationProtocolVersion: 2 },
+      2,
+    ),
+    { status: "ok", environmentId: "env-1" },
+  );
+  assert.equal(checkEnvironmentDescriptor({ error: "starting" }, 2).status, "invalid");
+  assert.equal(checkEnvironmentDescriptor(null, 2).status, "invalid");
+  assert.equal(
+    checkEnvironmentDescriptor(
+      { environmentId: "", serverVersion: "0.1.16", orchestrationProtocolVersion: 2 },
+      2,
+    ).status,
+    "invalid",
+  );
+  const unsupported = checkEnvironmentDescriptor(
+    { environmentId: "env-1", serverVersion: "0.2.0", orchestrationProtocolVersion: 3 },
+    2,
+  );
+  assert.equal(unsupported.status, "unsupported");
+  assert.match(unsupported.reason, /protocol 3/);
+});
+
+test("evaluateWatchdogState alerts on failure/stale heartbeat, repeats every repeatMs, and reports recovery", () => {
+  const REPEAT = 4 * 60 * 60 * 1_000;
+  // Healthy active service with fresh heartbeat
+  const ok = evaluateWatchdogState({
+    serviceState: "active",
+    heartbeatAgeMs: 10_000,
+    nowMs: T0,
+    repeatMs: REPEAT,
+  });
+  assert.equal(ok.healthy, true);
+  assert.equal(ok.action, "none");
+
+  // Failed service alerts immediately
+  const failed = evaluateWatchdogState({
+    serviceState: "failed",
+    exitStatus: 78,
+    heartbeatAgeMs: 5_000,
+    nowMs: T0 + 60_000,
+    repeatMs: REPEAT,
+  });
+  assert.equal(failed.healthy, false);
+  assert.equal(failed.action, "alert");
+  assert.match(failed.reason, /failed \(exit 78\)/);
+
+  // Within repeat window -> no duplicate alert
+  const suppressed = evaluateWatchdogState({
+    serviceState: "failed",
+    exitStatus: 78,
+    heartbeatAgeMs: 600_000,
+    nowMs: T0 + 60_000 + REPEAT - 1,
+    repeatMs: REPEAT,
+    state: failed.nextState,
+  });
+  assert.equal(suppressed.action, "none");
+
+  // After repeat window -> re-alerts
+  const repeated = evaluateWatchdogState({
+    serviceState: "failed",
+    exitStatus: 78,
+    heartbeatAgeMs: REPEAT,
+    nowMs: T0 + 60_000 + REPEAT,
+    repeatMs: REPEAT,
+    state: suppressed.nextState,
+  });
+  assert.equal(repeated.action, "alert");
+
+  // Recovery -> single recovered notice and cleared state
+  const recovered = evaluateWatchdogState({
+    serviceState: "active",
+    heartbeatAgeMs: 5_000,
+    nowMs: T0 + 120_000 + REPEAT,
+    repeatMs: REPEAT,
+    state: repeated.nextState,
+  });
+  assert.equal(recovered.healthy, true);
+  assert.equal(recovered.action, "recovered");
+  assert.equal(recovered.nextState, null);
+
+  // Active service with stale heartbeat alerts
+  const stale = evaluateWatchdogState({
+    serviceState: "active",
+    heartbeatAgeMs: 300_000,
+    nowMs: T0,
+    repeatMs: REPEAT,
+  });
+  assert.equal(stale.healthy, false);
+  assert.equal(stale.action, "alert");
+  assert.match(stale.reason, /disconnected/);
+
+  // Freshly started active service with no heartbeat yet stays quiet during grace window
+  const starting = evaluateWatchdogState({
+    serviceState: "active",
+    serviceActiveMs: 10_000,
+    heartbeatAgeMs: null,
+    nowMs: T0,
+    repeatMs: REPEAT,
+  });
+  assert.equal(starting.healthy, true);
+  assert.equal(starting.action, "none");
 });
 
 test("a failed run alerts", () => {

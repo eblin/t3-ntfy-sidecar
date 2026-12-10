@@ -1,0 +1,10 @@
+[Unit]
+Description=Check t3-ntfy-sidecar health every 5 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

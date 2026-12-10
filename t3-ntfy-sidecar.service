@@ -1,6 +1,7 @@
 [Unit]
 Description=T3 Code alerts to ntfy
 After=t3code.service network-online.target
+OnFailure=t3-ntfy-sidecar-watchdog.service
 
 [Service]
 Type=simple

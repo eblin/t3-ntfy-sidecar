@@ -50,16 +50,18 @@ Requires Node.js 22+ (uses built-in `WebSocket` and `fetch`; zero dependencies).
 
    ```bash
    mkdir -p ~/.config/systemd/user
-   cp t3-ntfy-sidecar.service ~/.config/systemd/user/
+   cp t3-ntfy-sidecar.service t3-ntfy-sidecar-watchdog.service t3-ntfy-sidecar-watchdog.timer ~/.config/systemd/user/
    ```
 
-   Edit `~/.config/systemd/user/t3-ntfy-sidecar.service` so `ExecStart` points
-   to your checkout of `sidecar.mjs` (and to your absolute `node` binary from
-   `which node` if Node is managed by fnm/nvm/mise). Then enable it:
+   Edit `~/.config/systemd/user/t3-ntfy-sidecar.service` and
+   `~/.config/systemd/user/t3-ntfy-sidecar-watchdog.service` so `ExecStart`
+   points to your checkout of `sidecar.mjs` / `watchdog.mjs` (and to your
+   absolute `node` binary from `which node` if Node is managed by
+   fnm/nvm/mise). Then enable both:
 
    ```bash
    systemctl --user daemon-reload
-   systemctl --user enable --now t3-ntfy-sidecar
+   systemctl --user enable --now t3-ntfy-sidecar.service t3-ntfy-sidecar-watchdog.timer
    ```
 
    You can also run it directly without systemd:
@@ -122,6 +124,16 @@ node --test                                 # unit tests
 
 Settings live in `~/.config/t3-ntfy-sidecar/env` (see `env.example`). Restart
 the unit after changing them.
+
+## Watchdog
+
+`sidecar.mjs` refreshes `$XDG_RUNTIME_DIR/t3-ntfy-sidecar.heartbeat` while
+connected and synchronized with T3 Code. `t3-ntfy-sidecar-watchdog.timer` runs
+`watchdog.mjs` every 5 minutes (and immediately via `OnFailure=` if the sidecar
+exits) to check that `t3-ntfy-sidecar.service` is active and its heartbeat is
+fresh (< 2 minutes old). If notifications go down, it sends a priority-5 ntfy
+alert and repeats every 4 hours until healthy again, followed by a single
+recovery notification.
 
 ## When it stops
 

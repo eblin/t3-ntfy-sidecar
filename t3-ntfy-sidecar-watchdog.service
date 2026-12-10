@@ -1,0 +1,10 @@
+[Unit]
+Description=Watchdog for t3-ntfy-sidecar notifications
+After=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/t3-ntfy-sidecar/env
+# Update the node and script paths to match t3-ntfy-sidecar.service.
+ExecStart=/usr/bin/env node /path/to/t3-ntfy-sidecar/watchdog.mjs
+NoNewPrivileges=true
